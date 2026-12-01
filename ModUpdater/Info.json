@@ -1,0 +1,11 @@
+{
+  "identifier": "jamesplotts/modupdater",
+  "version": "__VERSION__",
+  "name": "Mod Updates",
+  "author": "jamesplotts",
+  "description": "Adds a Mod Updates button to the Main Menu that checks installed mods against Nexus Mods using Info.json url fields, pins updatable mods to the top, and flags mods missing a url.",
+  "assemblies": ["ModUpdater.dll"],
+  "dependencies": {
+    "required": ["rr/game >=0.6.0"]
+  }
+}
