@@ -76,6 +76,44 @@ namespace ModUpdater
             return VersionCompareOutcome.Uncomparable;
         }
 
+        // Compares two version strings for ordering (positive if a > b, negative if a < b, 0 if equal/uncomparable).
+        public static int CompareOrder(string a, string b)
+        {
+            string sa = (a ?? string.Empty).Trim();
+            string sb = (b ?? string.Empty).Trim();
+
+            if (string.Equals(sa, sb, StringComparison.OrdinalIgnoreCase))
+                return 0;
+
+            bool paOk = TryParse(sa, out ParsedVersion pa);
+            bool pbOk = TryParse(sb, out ParsedVersion pb);
+            if (paOk && pbOk)
+                return CompareParsed(pa, pb);
+            if (paOk)
+                return 1;
+            if (pbOk)
+                return -1;
+            return string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string PickHighest(IEnumerable<string> versions)
+        {
+            string best = string.Empty;
+            bool hasBest = false;
+            foreach (string v in versions)
+            {
+                string trimmed = (v ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                    continue;
+                if (!hasBest || CompareOrder(trimmed, best) > 0)
+                {
+                    best = trimmed;
+                    hasBest = true;
+                }
+            }
+            return best;
+        }
+
         private static bool TryParse(string input, out ParsedVersion parsed)
         {
             parsed = default;

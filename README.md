@@ -1,5 +1,7 @@
 # Mod Updates
 
+Download: https://www.nexusmods.com/railroader/mods/2504 (or the GitHub releases)
+
 A Railroader 0.6+ mod that adds a **Mod Updates** option to the Main Menu and checks all of your installed mods against Nexus Mods.
 
 ## What It Does
@@ -41,3 +43,12 @@ dotnet build -c Release
 ```
 
 The release zip is created at `bin/ModUpdater_<version>.zip`.
+
+## Changelog
+
+### 0.1.1
+- Grouped companion asset packs sharing the same Nexus Mods URL (such as SCOLD) into a single row using the highest installed version across the group and displaying the Nexus mod name and pack count.
+- Added Mod Updates' own Nexus Mods `"url"` to `Info.json` so it checks itself for updates.
+
+### 0.1.0
+- Initial release for Railroader 0.6+.

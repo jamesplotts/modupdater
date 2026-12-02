@@ -16,6 +16,8 @@ namespace ModUpdater
     //  2. Up-to-date mods next
     //  3. Non-Nexus URL / lookup errors
     //  4. Mods missing "url" in Info.json with a prominent visual error message
+    // Companion packs sharing the same Nexus Mods URL are grouped into a single entry
+    // using the highest installed version across the group.
     internal sealed class ModUpdatesMenu : BuilderMenuBase<ModUpdatesMenu>
     {
         private const string ColorMuted = "#888888";
@@ -90,6 +92,9 @@ namespace ModUpdater
                 manager.AvailableDevPacks() ?? Enumerable.Empty<string>(),
                 StringComparer.OrdinalIgnoreCase);
 
+            // Group companion packs that point to the same Nexus Mods page (e.g. SCOLD, RTM).
+            var nexusGroups = new Dictionary<string, List<PackMember>>(StringComparer.OrdinalIgnoreCase);
+            var nexusMeta = new Dictionary<string, (string Domain, int ModId)>(StringComparer.OrdinalIgnoreCase);
             List<(string GameDomain, int ModId)> nexusTargets = new List<(string, int)>();
 
             foreach (var kv in manager.AvailablePacks)
@@ -104,35 +109,94 @@ namespace ModUpdater
                 string url = info.Url?.Trim();
                 bool isDev = devPacks.Contains(info.Identifier);
 
-                ModRowEntry entry = new ModRowEntry
+                PackMember member = new PackMember
                 {
                     Identifier = info.Identifier ?? kv.Key,
                     Name = string.IsNullOrWhiteSpace(info.Name) ? info.Identifier : info.Name,
                     Author = info.Author?.Trim(),
-                    InstalledVersion = info.Version?.Trim() ?? string.Empty,
+                    Version = info.Version?.Trim() ?? string.Empty,
                     Url = url,
                     IsDevPack = isDev
                 };
 
                 if (string.IsNullOrWhiteSpace(url))
                 {
-                    entry.State = RowState.MissingUrl;
-                    entry.DetailMessage = "Error: Info.json is missing the \"url\" field — cannot check Nexus Mods for updates.";
+                    _entries.Add(new ModRowEntry
+                    {
+                        Identifier = member.Identifier,
+                        Name = member.Name,
+                        Author = member.Author,
+                        InstalledVersion = member.Version,
+                        Url = null,
+                        IsDevPack = member.IsDevPack,
+                        Packs = new List<PackMember> { member },
+                        State = RowState.MissingUrl,
+                        DetailMessage = "Error: Info.json is missing the \"url\" field — cannot check Nexus Mods for updates."
+                    });
                 }
                 else if (VersionComparer.TryParseNexusUrl(url, out string domain, out int modId))
                 {
-                    entry.GameDomain = domain;
-                    entry.NexusModId = modId;
-                    entry.State = RowState.Checking;
-                    nexusTargets.Add((domain, modId));
+                    string key = NexusQueryResult.Key(domain, modId);
+                    if (!nexusGroups.TryGetValue(key, out List<PackMember> list))
+                    {
+                        list = new List<PackMember>();
+                        nexusGroups[key] = list;
+                        nexusMeta[key] = (domain, modId);
+                        nexusTargets.Add((domain, modId));
+                    }
+                    list.Add(member);
                 }
                 else
                 {
-                    entry.State = RowState.NonNexusUrl;
-                    entry.DetailMessage = "URL is not a Nexus Mods mod page; automatic version check skipped.";
+                    _entries.Add(new ModRowEntry
+                    {
+                        Identifier = member.Identifier,
+                        Name = member.Name,
+                        Author = member.Author,
+                        InstalledVersion = member.Version,
+                        Url = url,
+                        IsDevPack = member.IsDevPack,
+                        Packs = new List<PackMember> { member },
+                        State = RowState.NonNexusUrl,
+                        DetailMessage = "URL is not a Nexus Mods mod page; automatic version check skipped."
+                    });
                 }
+            }
 
-                _entries.Add(entry);
+            foreach (var kv in nexusGroups)
+            {
+                List<PackMember> members = kv.Value;
+                // Sort members so the primary pack comes first: highest version, then shortest identifier, then name.
+                members.Sort((a, b) =>
+                {
+                    int v = VersionComparer.CompareOrder(b.Version, a.Version);
+                    if (v != 0)
+                        return v;
+                    int len = a.Identifier.Length.CompareTo(b.Identifier.Length);
+                    if (len != 0)
+                        return len;
+                    return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                });
+
+                PackMember primary = members[0];
+                (string domain, int modId) = nexusMeta[kv.Key];
+                string overallVersion = VersionComparer.PickHighest(members.Select(m => m.Version));
+                if (string.IsNullOrEmpty(overallVersion))
+                    overallVersion = primary.Version;
+
+                _entries.Add(new ModRowEntry
+                {
+                    Identifier = primary.Identifier,
+                    Name = primary.Name,
+                    Author = primary.Author,
+                    InstalledVersion = overallVersion,
+                    Url = VersionComparer.BuildNexusModUrl(domain, modId),
+                    IsDevPack = members.Any(m => m.IsDevPack),
+                    GameDomain = domain,
+                    NexusModId = modId,
+                    Packs = members,
+                    State = RowState.Checking
+                });
             }
 
             SortEntries();
@@ -181,6 +245,11 @@ namespace ModUpdater
                 entry.NexusVersion = remote.Version;
                 entry.NexusStatus = remote.Status;
                 entry.UpdatedAt = remote.UpdatedAt;
+
+                // For multi-pack Nexus mods (e.g. SCOLD), use the Nexus mod title when available
+                // so the grouped row clearly represents the overall mod rather than just one sub-pack.
+                if (entry.Packs.Count > 1 && !string.IsNullOrWhiteSpace(remote.Name))
+                    entry.Name = remote.Name.Trim();
 
                 VersionCompareOutcome cmp = VersionComparer.Compare(entry.InstalledVersion, remote.Version);
                 switch (cmp)
@@ -373,6 +442,9 @@ namespace ModUpdater
         private static void RenderModRow(UIPanelBuilder scroll, ModRowEntry entry)
         {
             string devTag = entry.IsDevPack ? $" <size=80%><color={ColorMuted}>[ModDev]</color></size>" : string.Empty;
+            string packsTag = entry.Packs.Count > 1
+                ? $" <size=80%><color={ColorMuted}>({entry.Packs.Count} packs)</color></size>"
+                : string.Empty;
             string metaLine = BuildMetaLine(entry);
 
             scroll.HStack(h =>
@@ -385,8 +457,13 @@ namespace ModUpdater
                             ? $"<color={ColorWarning}><b>[UPDATE]</b></color> "
                             : string.Empty;
 
-                    left.AddLabel($"{prefix}<b>{Escape(entry.Name)}</b>{devTag}");
+                    left.AddLabel($"{prefix}<b>{Escape(entry.Name)}</b>{packsTag}{devTag}");
                     left.AddLabel(metaLine);
+
+                    if (entry.Packs.Count > 1)
+                    {
+                        left.AddLabel($"<size=78%><color={ColorMuted}>{Escape(BuildGroupedPacksLine(entry.Packs))}</color></size>");
+                    }
 
                     if (entry.State == RowState.MissingUrl)
                     {
@@ -407,6 +484,18 @@ namespace ModUpdater
                     RenderRightColumn(right, entry);
                 }).Width(210f);
             });
+        }
+
+        private static string BuildGroupedPacksLine(List<PackMember> packs)
+        {
+            const int maxShown = 3;
+            IEnumerable<string> shown = packs
+                .Take(maxShown)
+                .Select(p => string.IsNullOrEmpty(p.Version) ? p.Identifier : $"{p.Identifier} ({p.Version})");
+            string summary = "Packs: " + string.Join(", ", shown);
+            if (packs.Count > maxShown)
+                summary += $" (+{packs.Count - maxShown} more)";
+            return summary;
         }
 
         private static void RenderRightColumn(UIPanelBuilder right, ModRowEntry entry)
@@ -498,11 +587,15 @@ namespace ModUpdater
             List<string> bits = new List<string>();
             if (!string.IsNullOrEmpty(entry.Author))
                 bits.Add(Escape(entry.Author));
-            bits.Add(Escape(entry.Identifier));
+            if (entry.Packs.Count == 1)
+                bits.Add(Escape(entry.Identifier));
 
             string baseMeta = string.Join(" · ", bits);
             if (!string.IsNullOrEmpty(entry.Url))
-                return $"<size=80%><color={ColorMuted}>{baseMeta} · </color><color={ColorLink}>{UIPanelBuilder.UrlLinkMarkup(entry.Url)}</color></size>";
+            {
+                string sep = string.IsNullOrEmpty(baseMeta) ? string.Empty : " · ";
+                return $"<size=80%><color={ColorMuted}>{baseMeta}{sep}</color><color={ColorLink}>{UIPanelBuilder.UrlLinkMarkup(entry.Url)}</color></size>";
+            }
 
             return $"<size=80%><color={ColorMuted}>{baseMeta}</color></size>";
         }
@@ -522,6 +615,18 @@ namespace ModUpdater
             }
             if (entry.LocalIsAhead)
                 lines.Add("Installed version is newer than the Nexus page version.");
+
+            if (entry.Packs.Count > 1)
+            {
+                lines.Add(string.Empty);
+                lines.Add($"Grouped packs ({entry.Packs.Count}):");
+                const int maxTooltipPacks = 12;
+                foreach (PackMember p in entry.Packs.Take(maxTooltipPacks))
+                    lines.Add($"- {p.Name} ({p.Identifier} {p.Version})");
+                if (entry.Packs.Count > maxTooltipPacks)
+                    lines.Add($"... and {entry.Packs.Count - maxTooltipPacks} more");
+            }
+
             return string.Join("\n", lines);
         }
 
@@ -536,7 +641,11 @@ namespace ModUpdater
                 Contains(e.Author, q) ||
                 Contains(e.Identifier, q) ||
                 Contains(e.Url, q) ||
-                Contains(e.NexusName, q)).ToList();
+                Contains(e.NexusName, q) ||
+                e.Packs.Any(p =>
+                    Contains(p.Name, q) ||
+                    Contains(p.Author, q) ||
+                    Contains(p.Identifier, q))).ToList();
         }
 
         private static bool Contains(string haystack, string needle)
@@ -562,6 +671,16 @@ namespace ModUpdater
             MissingUrl
         }
 
+        private sealed class PackMember
+        {
+            public string Identifier;
+            public string Name;
+            public string Author;
+            public string Version;
+            public string Url;
+            public bool IsDevPack;
+        }
+
         private sealed class ModRowEntry
         {
             public string Identifier;
@@ -579,6 +698,8 @@ namespace ModUpdater
             public string NexusStatus;
             public string UpdatedAt;
             public bool LocalIsAhead;
+
+            public List<PackMember> Packs = new List<PackMember>();
 
             public RowState State;
             public string DetailMessage;

@@ -68,7 +68,7 @@ namespace ModUpdater
                         req.timeout = TimeoutSeconds;
                         req.SetRequestHeader("Content-Type", "application/json");
                         req.SetRequestHeader("Accept", "application/json");
-                        req.SetRequestHeader("User-Agent", "Railroader-ModUpdater/0.1.0");
+                        req.SetRequestHeader("User-Agent", "Railroader-ModUpdater/0.1.1");
 
                         yield return req.SendWebRequest();
 
