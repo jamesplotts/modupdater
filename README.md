@@ -7,9 +7,10 @@ A Railroader 0.6+ mod that adds a **Mod Updates** option to the Main Menu and ch
 ## What It Does
 
 - Adds a **Mod Updates** button right under **Mods** on the Main Menu.
-- Lists **all** installed external mods, with **updatable mods pinned to the top** showing installed vs. latest Nexus version and a one-click **Open Nexus** button (opening the Files tab in your browser).
-- Clearly flags any mod whose `Info.json` is missing the `"url"` field with a visual error message so players know why it can't be checked and can let the mod author know.
-- Uses Nexus Mods' public v2 GraphQL API in a single batched lookup—no Nexus API key required, no Harmony dependency, and no changes to your saves.
+- Lists **all** installed external mods, with **updatable mods pinned to the top** showing installed vs. latest Nexus version and one-click **Vortex** (opens Nexus's Mod Manager download page for the latest main file in your browser) and **Files** buttons.
+- **Automatically matches mods missing `"url"` in `Info.json`** against the Nexus Mods Railroader catalog (cached locally for 24 hours) plus a curated multi-pack map (`known-mods.json`) and optional user overrides (`links.json`).
+- Clearly flags any remaining unmatched mods whose `Info.json` is missing `"url"` so players know why they can't be checked and can let the mod author know.
+- Uses Nexus Mods' public v2 GraphQL API in batched lookups—no Nexus API key required, no Harmony dependency, and no changes to your saves.
 
 ## For Mod Authors
 
@@ -45,6 +46,11 @@ dotnet build -c Release
 The release zip is created at `bin/ModUpdater_<version>.zip`.
 
 ## Changelog
+
+### 0.2.0
+- Added one-click **Vortex** + **Files** buttons on updatable mods (opening Nexus's Mod Manager download page `?tab=files&file_id=<id>&nmm=1` in your browser when a unique latest main file exists, falling back to **Open Nexus** if a mod has multiple main variants).
+- Added automatic Nexus Mods Railroader catalog matching (24-hour local cache) for mods missing `"url"` in `Info.json`, using high-confidence name + author/uploader scoring and tagging matched rows as `[Matched]`.
+- Added curated multi-pack mapping (`known-mods.json`, e.g. collapsing all `RTM` scenery packs into one row) and optional user overrides (`links.json` in Railroader's `ModUpdater` data folder or next to `ModUpdater.dll`, supporting exact IDs, trailing `*` wildcards, or `""` to suppress an auto-match).
 
 ### 0.1.1
 - Grouped companion asset packs sharing the same Nexus Mods URL (such as SCOLD) into a single row using the highest installed version across the group and displaying the Nexus mod name and pack count.

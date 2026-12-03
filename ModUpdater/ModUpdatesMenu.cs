@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -30,7 +31,9 @@ namespace ModUpdater
         private readonly List<ModRowEntry> _entries = new List<ModRowEntry>();
 
         private Coroutine _checkCoroutine;
+        private Coroutine _filesCoroutine;
         private bool _isChecking;
+        private string _statusPhase;
         private string _globalError;
         private string _searchQuery = string.Empty;
         private DateTime? _lastCheckedLocal;
@@ -71,7 +74,13 @@ namespace ModUpdater
                 StopCoroutine(_checkCoroutine);
                 _checkCoroutine = null;
             }
+            if (_filesCoroutine != null)
+            {
+                StopCoroutine(_filesCoroutine);
+                _filesCoroutine = null;
+            }
             _isChecking = false;
+            _statusPhase = null;
         }
 
         private void StartCheck()
@@ -92,11 +101,7 @@ namespace ModUpdater
                 manager.AvailableDevPacks() ?? Enumerable.Empty<string>(),
                 StringComparer.OrdinalIgnoreCase);
 
-            // Group companion packs that point to the same Nexus Mods page (e.g. SCOLD, RTM).
-            var nexusGroups = new Dictionary<string, List<PackMember>>(StringComparer.OrdinalIgnoreCase);
-            var nexusMeta = new Dictionary<string, (string Domain, int ModId)>(StringComparer.OrdinalIgnoreCase);
-            List<(string GameDomain, int ModId)> nexusTargets = new List<(string, int)>();
-
+            List<PackMember> allPacks = new List<PackMember>();
             foreach (var kv in manager.AvailablePacks)
             {
                 AssetPackManager.DiscoveredPack pack = kv.Value;
@@ -109,16 +114,149 @@ namespace ModUpdater
                 string url = info.Url?.Trim();
                 bool isDev = devPacks.Contains(info.Identifier);
 
-                PackMember member = new PackMember
+                allPacks.Add(new PackMember
                 {
                     Identifier = info.Identifier ?? kv.Key,
                     Name = string.IsNullOrWhiteSpace(info.Name) ? info.Identifier : info.Name,
                     Author = info.Author?.Trim(),
                     Version = info.Version?.Trim() ?? string.Empty,
-                    Url = url,
+                    Url = string.IsNullOrWhiteSpace(url) ? null : url,
+                    UrlSource = string.IsNullOrWhiteSpace(url) ? UrlResolutionSource.None : UrlResolutionSource.InfoJson,
                     IsDevPack = isDev
-                };
+                });
+            }
 
+            if (allPacks.Count == 0)
+            {
+                _isChecking = false;
+                _lastCheckedLocal = DateTime.Now;
+                RebuildPanel();
+                return;
+            }
+
+            _isChecking = true;
+            _checkCoroutine = StartCoroutine(RunCheckFlow(allPacks));
+        }
+
+        private IEnumerator RunCheckFlow(List<PackMember> allPacks)
+        {
+            // 1. Apply user overrides from links.json ("" explicitly suppresses automatic matching).
+            Dictionary<string, string> userLinks = NexusCatalog.LoadUserLinks();
+            foreach (PackMember pack in allPacks)
+            {
+                if (!string.IsNullOrEmpty(pack.Url))
+                    continue;
+
+                if (NexusCatalog.TryLookupRule(userLinks, pack.Identifier, out string overrideUrl))
+                {
+                    if (string.IsNullOrEmpty(overrideUrl))
+                    {
+                        pack.SuppressAutoMatch = true;
+                    }
+                    else
+                    {
+                        pack.Url = overrideUrl;
+                        pack.UrlSource = UrlResolutionSource.UserLink;
+                    }
+                }
+            }
+
+            // 2. If any packs are still missing a URL, apply curated multi-pack rules (known-mods.json).
+            bool hasUnresolved = allPacks.Any(p => string.IsNullOrEmpty(p.Url) && !p.SuppressAutoMatch);
+            if (hasUnresolved)
+            {
+                _statusPhase = "Checking known mod mappings...";
+                RebuildPanel();
+
+                Dictionary<string, string> knownRules = null;
+                yield return NexusCatalog.EnsureKnownModsLoaded(true, r => knownRules = r);
+
+                foreach (PackMember pack in allPacks)
+                {
+                    if (!string.IsNullOrEmpty(pack.Url) || pack.SuppressAutoMatch)
+                        continue;
+
+                    if (NexusCatalog.TryLookupRule(knownRules, pack.Identifier, out string mappedUrl) &&
+                        !string.IsNullOrEmpty(mappedUrl))
+                    {
+                        pack.Url = mappedUrl;
+                        pack.UrlSource = UrlResolutionSource.KnownMods;
+                    }
+                }
+            }
+
+            // 3. If any packs STILL have no URL, match them against the cached/live Nexus Railroader catalog.
+            List<PackMember> stillUnresolved = allPacks
+                .Where(p => string.IsNullOrEmpty(p.Url) && !p.SuppressAutoMatch)
+                .ToList();
+
+            if (stillUnresolved.Count > 0)
+            {
+                _statusPhase = "Indexing Nexus Railroader catalog...";
+                RebuildPanel();
+
+                List<NexusCatalogEntry> catalog = null;
+                string catalogError = null;
+                yield return NexusCatalog.EnsureCatalogLoaded(
+                    false,
+                    (fetched, total) =>
+                    {
+                        _statusPhase = total > 0
+                            ? $"Indexing Nexus Railroader catalog ({fetched}/{total})..."
+                            : $"Indexing Nexus Railroader catalog ({fetched})...";
+                        RebuildPanel();
+                    },
+                    (mods, err) =>
+                    {
+                        catalog = mods;
+                        catalogError = err;
+                    });
+
+                if (!string.IsNullOrEmpty(catalogError))
+                {
+                    ModEntry.Log?.Warning("ModUpdater: Nexus catalog lookup failed: " + catalogError);
+                }
+                else if (catalog != null && catalog.Count > 0)
+                {
+                    foreach (PackMember pack in stillUnresolved)
+                    {
+                        if (NexusCatalogMatcher.TryMatch(catalog, pack.Name, pack.Author, pack.Identifier, out NexusCatalogEntry hit))
+                        {
+                            pack.Url = VersionComparer.BuildNexusModUrl("railroader", hit.Id);
+                            pack.UrlSource = UrlResolutionSource.CatalogMatch;
+                        }
+                    }
+                }
+            }
+
+            // 4. Group packs by resolved Nexus URL and run the live version check.
+            _statusPhase = null;
+            List<(string GameDomain, int ModId)> nexusTargets = BuildEntriesFromPacks(allPacks);
+
+            if (nexusTargets.Count == 0)
+            {
+                _checkCoroutine = null;
+                _isChecking = false;
+                _lastCheckedLocal = DateTime.Now;
+                RebuildPanel();
+                yield break;
+            }
+
+            RebuildPanel();
+            yield return NexusClient.FetchMods(nexusTargets, OnNexusResult);
+        }
+
+        private List<(string GameDomain, int ModId)> BuildEntriesFromPacks(List<PackMember> allPacks)
+        {
+            _entries.Clear();
+
+            var nexusGroups = new Dictionary<string, List<PackMember>>(StringComparer.OrdinalIgnoreCase);
+            var nexusMeta = new Dictionary<string, (string Domain, int ModId)>(StringComparer.OrdinalIgnoreCase);
+            List<(string GameDomain, int ModId)> nexusTargets = new List<(string, int)>();
+
+            foreach (PackMember member in allPacks)
+            {
+                string url = member.Url;
                 if (string.IsNullOrWhiteSpace(url))
                 {
                     _entries.Add(new ModRowEntry
@@ -128,10 +266,11 @@ namespace ModUpdater
                         Author = member.Author,
                         InstalledVersion = member.Version,
                         Url = null,
+                        UrlSource = UrlResolutionSource.None,
                         IsDevPack = member.IsDevPack,
                         Packs = new List<PackMember> { member },
                         State = RowState.MissingUrl,
-                        DetailMessage = "Error: Info.json is missing the \"url\" field — cannot check Nexus Mods for updates."
+                        DetailMessage = "Error: Missing \"url\" in Info.json and no match found on Nexus Mods."
                     });
                 }
                 else if (VersionComparer.TryParseNexusUrl(url, out string domain, out int modId))
@@ -155,6 +294,7 @@ namespace ModUpdater
                         Author = member.Author,
                         InstalledVersion = member.Version,
                         Url = url,
+                        UrlSource = member.UrlSource,
                         IsDevPack = member.IsDevPack,
                         Packs = new List<PackMember> { member },
                         State = RowState.NonNexusUrl,
@@ -184,6 +324,10 @@ namespace ModUpdater
                 if (string.IsNullOrEmpty(overallVersion))
                     overallVersion = primary.Version;
 
+                // If any pack in the group came straight from Info.json, treat the group's URL as InfoJson;
+                // otherwise prefer UserLink -> KnownMods -> CatalogMatch.
+                UrlResolutionSource groupSource = PickBestSource(members);
+
                 _entries.Add(new ModRowEntry
                 {
                     Identifier = primary.Identifier,
@@ -191,6 +335,7 @@ namespace ModUpdater
                     Author = primary.Author,
                     InstalledVersion = overallVersion,
                     Url = VersionComparer.BuildNexusModUrl(domain, modId),
+                    UrlSource = groupSource,
                     IsDevPack = members.Any(m => m.IsDevPack),
                     GameDomain = domain,
                     NexusModId = modId,
@@ -200,18 +345,20 @@ namespace ModUpdater
             }
 
             SortEntries();
+            return nexusTargets;
+        }
 
-            if (nexusTargets.Count == 0)
-            {
-                _isChecking = false;
-                _lastCheckedLocal = DateTime.Now;
-                RebuildPanel();
-                return;
-            }
-
-            _isChecking = true;
-            RebuildPanel();
-            _checkCoroutine = StartCoroutine(NexusClient.FetchMods(nexusTargets, OnNexusResult));
+        private static UrlResolutionSource PickBestSource(List<PackMember> members)
+        {
+            if (members.Any(m => m.UrlSource == UrlResolutionSource.InfoJson))
+                return UrlResolutionSource.InfoJson;
+            if (members.Any(m => m.UrlSource == UrlResolutionSource.UserLink))
+                return UrlResolutionSource.UserLink;
+            if (members.Any(m => m.UrlSource == UrlResolutionSource.KnownMods))
+                return UrlResolutionSource.KnownMods;
+            if (members.Any(m => m.UrlSource == UrlResolutionSource.CatalogMatch))
+                return UrlResolutionSource.CatalogMatch;
+            return UrlResolutionSource.None;
         }
 
         private void OnNexusResult(NexusQueryResult result)
@@ -241,6 +388,7 @@ namespace ModUpdater
                     continue;
                 }
 
+                entry.NexusGameId = remote.GameId;
                 entry.NexusName = remote.Name;
                 entry.NexusVersion = remote.Version;
                 entry.NexusStatus = remote.Status;
@@ -273,6 +421,41 @@ namespace ModUpdater
 
             SortEntries();
             RebuildPanel();
+
+            // Look up the latest MAIN fileId for updatable mods so the Vortex button can jump straight
+            // to Nexus's Mod Manager Download page (?tab=files&file_id=<id>&nmm=1).
+            var fileTargets = _entries
+                .Where(e => e.State == RowState.UpdateAvailable && e.NexusGameId > 0 && e.NexusModId > 0)
+                .Select(e => (NexusQueryResult.Key(e.GameDomain, e.NexusModId), e.NexusGameId, e.NexusModId, e.NexusVersion))
+                .ToList();
+
+            if (fileTargets.Count > 0)
+                _filesCoroutine = StartCoroutine(NexusClient.FetchMainFiles(fileTargets, OnMainFilesResult));
+        }
+
+        private void OnMainFilesResult(Dictionary<string, NexusMainFileInfo> filesByKey)
+        {
+            _filesCoroutine = null;
+            if (filesByKey == null || filesByKey.Count == 0)
+                return;
+
+            bool changed = false;
+            foreach (ModRowEntry entry in _entries)
+            {
+                if (entry.State != RowState.UpdateAvailable || string.IsNullOrEmpty(entry.GameDomain))
+                    continue;
+                string key = NexusQueryResult.Key(entry.GameDomain, entry.NexusModId);
+                if (!filesByKey.TryGetValue(key, out NexusMainFileInfo info) || info == null)
+                    continue;
+
+                entry.MainFileId = info.FileId;
+                entry.MainFileName = info.Name;
+                entry.MainFileAmbiguous = info.Ambiguous;
+                changed = true;
+            }
+
+            if (changed)
+                RebuildPanel();
         }
 
         private void SortEntries()
@@ -337,7 +520,10 @@ namespace ModUpdater
             List<string> parts = new List<string>();
             if (_isChecking)
             {
-                parts.Add($"<color={ColorWarning}><b>Checking {checking} Nexus mod(s)...</b></color>");
+                string statusText = !string.IsNullOrEmpty(_statusPhase)
+                    ? Escape(_statusPhase)
+                    : $"Checking {checking} Nexus mod(s)...";
+                parts.Add($"<color={ColorWarning}><b>{statusText}</b></color>");
             }
             else if (updates > 0)
             {
@@ -352,12 +538,12 @@ namespace ModUpdater
                 parts.Add($"<color={ColorSuccess}>{upToDate} up to date</color>");
 
             if (missingUrl > 0)
-                parts.Add($"<color={ColorError}><b>{missingUrl} missing \"url\" in Info.json</b></color>");
+                parts.Add($"<color={ColorError}><b>{missingUrl} unmatched</b></color>");
 
             if (otherIssues > 0)
                 parts.Add($"<color={ColorMuted}>{otherIssues} unchecked</color>");
 
-            if (_entries.Count == 0)
+            if (_entries.Count == 0 && !_isChecking)
                 parts.Add($"<color={ColorMuted}>No external mods installed.</color>");
 
             string summary = string.Join($"  <color={ColorMuted}>·</color>  ", parts);
@@ -374,9 +560,11 @@ namespace ModUpdater
 
             if (visible.Count == 0)
             {
-                string msg = _entries.Count == 0
-                    ? "<i>No external mods found in Mods or ModDev.</i>"
-                    : "<i>No mods match the current filter.</i>";
+                string msg = _isChecking && !string.IsNullOrEmpty(_statusPhase)
+                    ? $"<i>{Escape(_statusPhase)}</i>"
+                    : _entries.Count == 0
+                        ? "<i>No external mods found in Mods or ModDev.</i>"
+                        : "<i>No mods match the current filter.</i>";
                 scroll.AddLabel(msg);
                 return;
             }
@@ -408,8 +596,8 @@ namespace ModUpdater
             RenderGroup(
                 scroll,
                 visible.Where(e => e.State == RowState.MissingUrl).ToList(),
-                $"<color={ColorError}>Missing \"url\" in Info.json</color>",
-                $"<size=85%><color={ColorError}>These mods cannot be checked for updates because their Info.json has no \"url\" field. " +
+                $"<color={ColorError}>Missing \"url\" in Info.json (Unmatched)</color>",
+                $"<size=85%><color={ColorError}>These mods have no \"url\" field in Info.json and could not be matched automatically on Nexus Mods. " +
                 "Mod authors: add \"url\": \"https://www.nexusmods.com/railroader/mods/<id>\" to Info.json.</color></size>");
         }
 
@@ -445,6 +633,7 @@ namespace ModUpdater
             string packsTag = entry.Packs.Count > 1
                 ? $" <size=80%><color={ColorMuted}>({entry.Packs.Count} packs)</color></size>"
                 : string.Empty;
+            string sourceTag = BuildSourceTag(entry.UrlSource);
             string metaLine = BuildMetaLine(entry);
 
             scroll.HStack(h =>
@@ -457,7 +646,7 @@ namespace ModUpdater
                             ? $"<color={ColorWarning}><b>[UPDATE]</b></color> "
                             : string.Empty;
 
-                    left.AddLabel($"{prefix}<b>{Escape(entry.Name)}</b>{packsTag}{devTag}");
+                    left.AddLabel($"{prefix}<b>{Escape(entry.Name)}</b>{packsTag}{sourceTag}{devTag}");
                     left.AddLabel(metaLine);
 
                     if (entry.Packs.Count > 1)
@@ -468,7 +657,7 @@ namespace ModUpdater
                     if (entry.State == RowState.MissingUrl)
                     {
                         left.AddLabel(
-                            $"<size=85%><color={ColorError}><b>Error:</b> Missing \"url\" in Info.json — cannot check Nexus Mods for updates.</color></size>");
+                            $"<size=85%><color={ColorError}><b>Error:</b> Missing \"url\" in Info.json — no match found on Nexus Mods.</color></size>");
                     }
                     else if (!string.IsNullOrEmpty(entry.DetailMessage))
                     {
@@ -482,8 +671,23 @@ namespace ModUpdater
                 h.VStack(right =>
                 {
                     RenderRightColumn(right, entry);
-                }).Width(210f);
+                }).Width(235f);
             });
+        }
+
+        private static string BuildSourceTag(UrlResolutionSource source)
+        {
+            switch (source)
+            {
+                case UrlResolutionSource.CatalogMatch:
+                    return $" <size=78%><color={ColorLink}>[Matched]</color></size>";
+                case UrlResolutionSource.KnownMods:
+                    return $" <size=78%><color={ColorLink}>[Mapped]</color></size>";
+                case UrlResolutionSource.UserLink:
+                    return $" <size=78%><color={ColorLink}>[Linked]</color></size>";
+                default:
+                    return string.Empty;
+            }
         }
 
         private static string BuildGroupedPacksLine(List<PackMember> packs)
@@ -513,8 +717,28 @@ namespace ModUpdater
                     right.HStack(btns =>
                     {
                         btns.Spacer();
-                        btns.AddButtonCompact("Open Nexus", () => Application.OpenURL(filesUrl))
-                            .Tooltip("Open Nexus Mods Files Tab", tip);
+                        if (entry.MainFileId > 0)
+                        {
+                            string vortexUrl = VersionComparer.BuildNexusVortexUrl(entry.GameDomain, entry.NexusModId, entry.MainFileId);
+                            string fileLabel = string.IsNullOrWhiteSpace(entry.MainFileName)
+                                ? $"file #{entry.MainFileId}"
+                                : entry.MainFileName;
+                            btns.AddButtonCompact("Vortex", () => Application.OpenURL(vortexUrl))
+                                .Tooltip(
+                                    "Download with Vortex (via Browser)",
+                                    $"Opens the Nexus Mod Manager download page in your browser for:\n{fileLabel}");
+                            btns.Spacer(4f);
+                            btns.AddButtonCompact("Files", () => Application.OpenURL(filesUrl))
+                                .Tooltip("Open Nexus Mods Files Tab", tip);
+                        }
+                        else
+                        {
+                            string fallbackTip = entry.MainFileAmbiguous
+                                ? tip + "\n\nMultiple main files found on Nexus — choose the file on the Files tab."
+                                : tip;
+                            btns.AddButtonCompact("Open Nexus", () => Application.OpenURL(filesUrl))
+                                .Tooltip("Open Nexus Mods Files Tab", fallbackTip);
+                        }
                     });
                     break;
                 }
@@ -616,6 +840,19 @@ namespace ModUpdater
             if (entry.LocalIsAhead)
                 lines.Add("Installed version is newer than the Nexus page version.");
 
+            switch (entry.UrlSource)
+            {
+                case UrlResolutionSource.CatalogMatch:
+                    lines.Add("URL source: Auto-matched via Nexus Railroader catalog (Info.json has no \"url\").");
+                    break;
+                case UrlResolutionSource.KnownMods:
+                    lines.Add("URL source: Mapped via known-mods.json (Info.json has no \"url\").");
+                    break;
+                case UrlResolutionSource.UserLink:
+                    lines.Add("URL source: User override from links.json.");
+                    break;
+            }
+
             if (entry.Packs.Count > 1)
             {
                 lines.Add(string.Empty);
@@ -678,6 +915,8 @@ namespace ModUpdater
             public string Author;
             public string Version;
             public string Url;
+            public UrlResolutionSource UrlSource;
+            public bool SuppressAutoMatch;
             public bool IsDevPack;
         }
 
@@ -688,9 +927,11 @@ namespace ModUpdater
             public string Author;
             public string InstalledVersion;
             public string Url;
+            public UrlResolutionSource UrlSource;
             public bool IsDevPack;
 
             public string GameDomain;
+            public int NexusGameId;
             public int NexusModId;
 
             public string NexusName;
@@ -698,6 +939,10 @@ namespace ModUpdater
             public string NexusStatus;
             public string UpdatedAt;
             public bool LocalIsAhead;
+
+            public int MainFileId;
+            public string MainFileName;
+            public bool MainFileAmbiguous;
 
             public List<PackMember> Packs = new List<PackMember>();
 

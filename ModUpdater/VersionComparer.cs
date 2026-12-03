@@ -50,6 +50,11 @@ namespace ModUpdater
             return $"https://www.nexusmods.com/{gameDomain}/mods/{modId}?tab=files";
         }
 
+        public static string BuildNexusVortexUrl(string gameDomain, int modId, int fileId)
+        {
+            return $"https://www.nexusmods.com/{gameDomain}/mods/{modId}?tab=files&file_id={fileId}&nmm=1";
+        }
+
         public static VersionCompareOutcome Compare(string installed, string remote)
         {
             string a = (installed ?? string.Empty).Trim();
